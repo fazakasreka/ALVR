@@ -101,6 +101,13 @@ impl Default for ClientStatus {
 /// leads color by a frame or two; anything beyond this is a stream that stopped pairing up.
 const MAX_PENDING_ALPHA_FRAMES: usize = 8;
 
+/// Most decoded color frames held back while their alpha frames decode.
+const MAX_PENDING_COLOR_FRAMES: usize = 8;
+
+/// Longest a color frame is held back waiting for its alpha frame. The alpha stream normally
+/// catches up within a few milliseconds; this only matters if it stops altogether.
+const MAX_ALPHA_WAIT: Duration = Duration::from_millis(50);
+
 /// The emulated headset's STAGE space, which every pose goes out in.
 #[derive(Clone, Copy)]
 pub struct Stage {
@@ -497,6 +504,9 @@ pub struct EmulatedClient {
     alpha_decoder: Arc<Mutex<Option<Box<dyn VideoDecoder>>>>,
     /// Decoded alpha frames not yet matched to a displayed color frame, oldest first.
     pending_alpha: VecDeque<DecodedFrame>,
+    /// Decoded color frames held back until their alpha frame is decoded, oldest first, with the
+    /// time each left the decoder.
+    pending_color: VecDeque<(Instant, DecodedFrame)>,
     /// Whether the server agreed to send the alpha stream for the current connection.
     alpha_stream_negotiated: bool,
     /// Passthrough mode from the settings, before checking it against what was negotiated.
@@ -553,6 +563,7 @@ impl EmulatedClient {
             decoder: Arc::new(Mutex::new(None)),
             alpha_decoder: Arc::new(Mutex::new(None)),
             pending_alpha: VecDeque::new(),
+            pending_color: VecDeque::new(),
             alpha_stream_negotiated: false,
             configured_passthrough: None,
             sent_buttons: HashMap::new(),
@@ -782,6 +793,7 @@ impl EmulatedClient {
                     self.update_passthrough();
                     // Paired by timestamp, so frames of the old stream must not meet the new one.
                     self.pending_alpha.clear();
+                    self.pending_color.clear();
 
                     self.sent_buttons.clear();
                     self.announced_inputs = None;
@@ -903,23 +915,59 @@ impl EmulatedClient {
         };
     }
 
-    /// Takes the most recent decoded frame, discarding any older ones still queued.
+    /// Takes the most recent decoded frame that is ready to show, discarding any older ones.
     ///
     /// Showing the newest frame rather than the oldest keeps the view current when rendering falls
     /// behind decoding, which matters more for a debugging view than displaying every frame.
+    ///
+    /// With the alpha stream, a color frame is ready only once the alpha stream has reached it.
+    /// The server sends each alpha frame after its color frame, so the color frame usually decodes
+    /// first; showing it straight away would pair it with the previous frame's mask, which leaves a
+    /// trail behind anything that moves, as wide as one frame of its motion. Holding it back costs
+    /// the few milliseconds the alpha frame takes to decode.
     pub fn take_latest_frame(&mut self) -> Option<DecodedFrame> {
-        let mut latest = None;
-
         {
             let mut lock = self.decoder.lock();
             let decoder = lock.as_mut()?;
 
             while let Some(frame) = decoder.poll_frame() {
-                latest = Some(frame);
+                self.pending_color.push_back((Instant::now(), frame));
             }
         }
 
-        latest
+        while self.pending_color.len() > MAX_PENDING_COLOR_FRAMES {
+            self.pending_color.pop_front();
+        }
+
+        let ready = if matches!(self.status.passthrough, Some(PassthroughMode::AlphaStream(_))) {
+            self.drain_alpha_decoder();
+
+            // Reached means an alpha frame at or after this timestamp exists: either its own, or a
+            // later one proving its own was lost and is not coming.
+            let alpha_reached = self.pending_alpha.back().map(|frame| frame.timestamp());
+
+            self.pending_color.iter().rposition(|(decoded_at, frame)| {
+                alpha_reached.is_some_and(|alpha| alpha >= frame.timestamp())
+                    || decoded_at.elapsed() >= MAX_ALPHA_WAIT
+            })?
+        } else {
+            self.pending_color.len().checked_sub(1)?
+        };
+
+        self.pending_color.drain(..=ready).last().map(|(_, frame)| frame)
+    }
+
+    /// Moves every decoded alpha frame into `pending_alpha`, keeping only the newest few.
+    fn drain_alpha_decoder(&mut self) {
+        if let Some(decoder) = self.alpha_decoder.lock().as_mut() {
+            while let Some(frame) = decoder.poll_frame() {
+                self.pending_alpha.push_back(frame);
+            }
+        }
+
+        while self.pending_alpha.len() > MAX_PENDING_ALPHA_FRAMES {
+            self.pending_alpha.pop_front();
+        }
     }
 
     /// Takes the alpha frame to show with the color frame stamped `color_timestamp`.
@@ -930,15 +978,7 @@ impl EmulatedClient {
     /// applies, and the caller keeps the alpha it already has: holding the previous mask for a
     /// frame looks far better than flashing opaque or transparent.
     pub fn take_alpha_frame(&mut self, color_timestamp: Duration) -> Option<DecodedFrame> {
-        if let Some(decoder) = self.alpha_decoder.lock().as_mut() {
-            while let Some(frame) = decoder.poll_frame() {
-                self.pending_alpha.push_back(frame);
-            }
-        }
-
-        while self.pending_alpha.len() > MAX_PENDING_ALPHA_FRAMES {
-            self.pending_alpha.pop_front();
-        }
+        self.drain_alpha_decoder();
 
         let mut matched = None;
         while self
